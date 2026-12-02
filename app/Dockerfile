@@ -21,5 +21,7 @@ ENV COLD_DIR=/data/cold \
 
 EXPOSE 8000
 
-# 单 worker 多线程：调阅单/热副本状态保存在进程内存中
-CMD ["gunicorn", "--bind", "0.0.0.0:8000", "--workers", "1", "--threads", "16", "app:app"]
+# 单 worker 多线程：调阅单/热副本状态保存在进程内存中。
+# 显式 gthread：慢下载占着线程流式发送时，状态查询与复位仍可并发处理；
+# --timeout 调大，避免长时间慢速下载被 worker 超时回收。
+CMD ["gunicorn", "--bind", "0.0.0.0:8000", "--worker-class", "gthread", "--workers", "1", "--threads", "16", "--timeout", "600", "app:app"]

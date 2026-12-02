@@ -17,17 +17,29 @@
   .flash-ok{background:#ecfdf5;border:1px solid #a7f3d0;padding:8px;margin:6px 0;border-radius:4px}
   .flash-error{background:#fef2f2;border:1px solid #fecaca;padding:8px;margin:6px 0;border-radius:4px}
   button{padding:3px 10px;font-size:12px;cursor:pointer}
+  button.btn-reset{padding:9px 18px;font-size:14px;font-weight:600;color:#fff;background:#dc2626;border:1px solid #b91c1c;border-radius:6px;cursor:pointer}
+  button.btn-reset:hover{background:#b91c1c}
+  .toolbar{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;flex-wrap:wrap}
   .tag{padding:1px 6px;border-radius:3px;font-size:12px;white-space:nowrap}
   .st-RESTORING{background:#fef9c3}.st-READY{background:#dcfce7}
   .st-FAILED{background:#fee2e2}.st-RETURNED{background:#e5e7eb}
   .mono{font-family:ui-monospace,Consolas,monospace;font-size:12px}
   form{display:inline}
   .muted{color:#666;font-size:12px}
+  .lingering-note{margin-top:6px;color:#92400e;background:#fffbeb;border:1px solid #fde68a;border-radius:4px;padding:6px 8px;display:inline-block}
 </style>
 </head>
 <body>
-<h1>冷存录波包调阅平台</h1>
-<div class="muted">检修员复核振动异常专用 · 页面每 2 秒自动刷新</div>
+<div class="toolbar">
+  <div>
+    <h1>冷存录波包调阅平台</h1>
+    <div class="muted">检修员复核振动异常专用 · 页面每 2 秒自动刷新 · 当前演练轮次 #{{ epoch }}</div>
+  </div>
+  <form method="post" action="{{ url_for('reset_page') }}"
+        onsubmit="return confirm('确认执行演练复位？\n\n1. 清空当前全部调阅单与热副本状态，旧单复位后不能再发起下载；\n2. 停止并清理所有旧恢复（暂停中的也会退出）；\n3. 已开始的慢下载可继续收完，结束或断开后释放占用；\n4. 旧副本在写入/下载/清理期间仍计入热卷用量；\n5. 复位后新申请按剩余额度受理。');">
+    <button type="submit" class="btn-reset">演练复位（清空全部单据与热卷）</button>
+  </form>
+</div>
 
 {% with messages = get_flashed_messages(with_categories=true) %}
   {% for category, m in messages %}
@@ -35,10 +47,36 @@
   {% endfor %}
 {% endwith %}
 
-<h2>热卷用量（恢复中的副本也计入）</h2>
+<h2>热卷用量（恢复中、慢下载占用、复位残留均计入）</h2>
 {% set pct = (used * 100 / quota) | round(1) %}
 <span class="bar"><div class="{% if pct > 85 %}hot{% endif %}" style="width: {{ (used * 100 / quota) | round(0) | int }}%"></div></span>
 &nbsp;{{ used }} / {{ quota }} 字节（{{ pct }}%）
+<div class="muted" style="margin-top:4px">
+  当前轮次副本 {{ active_used }} 字节；复位/回收残留 {{ lingering_used }} 字节
+  （{{ lingering|length }} 份，进行中下载连接 {{ lingering_downloads }} 个）。
+  慢下载未结束或断开前，这部分不会被算成空闲。
+</div>
+
+{% if lingering %}
+<h2>复位 / 回收残留（旧轮次副本，仍计热卷用量，清理或下载结束后自动消失）</h2>
+<table>
+  <tr><th>副本号</th><th>冷包</th><th>状态</th><th>剥离原因</th><th>恢复进度</th><th>占用</th><th>下载连接</th></tr>
+  {% for c in lingering %}
+  <tr>
+    <td class="mono">{{ c.id }}</td>
+    <td class="mono">{{ c.package_id }}</td>
+    <td>
+      <span class="tag st-{{ c.state }}">{{ copy_labels.get(c.state, '清理中') }}</span>
+      {% if c.paused %}<span class="tag st-RETURNED">已暂停</span>{% endif %}
+    </td>
+    <td>{% if c.retired_reason == 'reset' %}演练复位{% elif c.retired_reason == 'evict' %}闲置回收延后（下载中）{% else %}清理中{% endif %}</td>
+    <td>{{ (c.progress * 100 / c.reserved) | round(1) }}%</td>
+    <td>{{ (c.reserved / 1048576) | round(0) | int }} MiB</td>
+    <td>{{ c.dl_active }}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% endif %}
 
 <h2>冷包（冷盘保留原件，内置 SHA-256 校验值）</h2>
 <table>
@@ -63,9 +101,9 @@
   {% endfor %}
 </table>
 
-<h2>热副本</h2>
+<h2>热副本（当前演练轮次 #{{ epoch }}）</h2>
 <table>
-  <tr><th>副本号</th><th>冷包</th><th>状态</th><th>恢复进度</th><th>占用</th><th>未归还单</th><th>操作</th></tr>
+  <tr><th>副本号</th><th>冷包</th><th>状态</th><th>恢复进度</th><th>占用</th><th>未归还单</th><th>下载连接</th><th>操作</th></tr>
   {% for c in copies %}
   <tr>
     <td class="mono">{{ c.id }}</td>
@@ -77,26 +115,29 @@
     <td>{{ (c.progress * 100 / c.reserved) | round(1) }}%</td>
     <td>{{ (c.reserved / 1048576) | round(0) | int }} MiB</td>
     <td>{{ active_counts[c.id] }}</td>
+    <td>{{ c.dl_active }}</td>
     <td>
       {% if c.state == 'RESTORING' %}
       <form method="post" action="{{ url_for('toggle_pause', copy_id=c.id) }}">
         <button type="submit">{{ '继续恢复' if c.paused else '暂停恢复' }}</button>
       </form>
-      {% elif active_counts[c.id] == 0 %}
+      {% elif active_counts[c.id] == 0 and c.dl_active == 0 %}
       <form method="post" action="{{ url_for('evict_copy', copy_id=c.id) }}">
         <button type="submit">回收</button>
       </form>
+      {% elif c.dl_active > 0 %}
+      <span class="muted">慢下载中，结束后可回收</span>
       {% else %}
       <span class="muted">有未归还单，保留</span>
       {% endif %}
     </td>
   </tr>
   {% else %}
-  <tr><td colspan="7" class="muted">（空）</td></tr>
+  <tr><td colspan="8" class="muted">（空）</td></tr>
   {% endfor %}
 </table>
 
-<h2>调阅单</h2>
+<h2>调阅单（仅当前轮次；复位后旧单立即失效）</h2>
 <table>
   <tr><th>单号</th><th>冷包</th><th>状态</th><th>错误信息</th><th>下载次数</th><th>申请时间</th><th>操作</th></tr>
   {% for o in orders %}
